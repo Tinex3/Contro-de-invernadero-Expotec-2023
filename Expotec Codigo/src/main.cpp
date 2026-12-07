@@ -1,137 +1,141 @@
+// =============================================================
+// Control de Invernadero - ESP32 con FreeRTOS
+// Comunicación TCP/IP via API REST
+// =============================================================
+
 #include <Arduino.h>
-#include <DHT.h>
+#include "pins.h"
+#include "greenhouse_types.h"
+#include "error_codes.h"
+#include "storage_manager.h"
+#include "sensor_manager.h"
+#include "actuator_manager.h"
+#include "wifi_manager.h"
+#include "api_server.h"
 
-#define DHTPIN 2
-#define DHTTYPE DHT11
+// Configuración global (accesible desde todos los módulos)
+GreenhouseConfig g_config;
 
-#define BAUDIOS 115200
-#define TIEMPO_ACCION 5000 // Tiempo de ejecución de la acción en milisegundos (por ejemplo, 5 segundos)
-#define INTERVALO_LECTURA 500 // Intervalo de lectura en milisegundos (150 ms en este caso)
+// Handles de tareas FreeRTOS
+static TaskHandle_t taskSensorHandle   = nullptr;
+static TaskHandle_t taskActuatorHandle = nullptr;
+static TaskHandle_t taskWiFiHandle     = nullptr;
+static TaskHandle_t taskAPIHandle      = nullptr;
 
-#define LM35 A0
-#define EN_TIERRA A1
-
-
-#define BOMBA 3
-#define VENTILADOR1 4
-#define VENTILADOR2 5
-
-DHT dht(DHTPIN, DHTTYPE);
-
-enum Estado {
-    ESPERANDO_COMANDO,
-    EJECUTANDO_ACCION
-};
-
-Estado estado = ESPERANDO_COMANDO;
-unsigned long tiempoInicioAccion = 0;
-unsigned long tiempoUltimaLectura = 0;
-
-void lecturadedatos();
-void ejecutarComando(char comando);
-void activarBomba();
-void activarVentilador1();
-void activarVentilador2();
-void detenerSalidas();
-
+// LED de estado
+static void statusLEDTask(void* param) {
+    pinMode(PIN_LED_STATUS, OUTPUT);
+    for (;;) {
+        if (ErrorManager::getActiveFlags() != 0) {
+            // Parpadeo rápido = hay errores
+            digitalWrite(PIN_LED_STATUS, HIGH);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            digitalWrite(PIN_LED_STATUS, LOW);
+            vTaskDelay(pdMS_TO_TICKS(100));
+        } else if (!WiFiManager::isConnected()) {
+            // Parpadeo lento = sin WiFi
+            digitalWrite(PIN_LED_STATUS, HIGH);
+            vTaskDelay(pdMS_TO_TICKS(500));
+            digitalWrite(PIN_LED_STATUS, LOW);
+            vTaskDelay(pdMS_TO_TICKS(500));
+        } else {
+            // LED fijo = todo OK
+            digitalWrite(PIN_LED_STATUS, HIGH);
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+}
 
 void setup() {
-    Serial.begin(BAUDIOS);
-    dht.begin();
-    pinMode(LM35, INPUT);
-    pinMode(EN_TIERRA, INPUT);
-    pinMode(BOMBA, OUTPUT);
-    pinMode(VENTILADOR1, OUTPUT);
-    pinMode(VENTILADOR2, OUTPUT);
+    Serial.begin(115200);
+    delay(1000);
+
+    Serial.println("=========================================");
+    Serial.println("  Invernadero ESP32 - v2.0.0");
+    Serial.println("  FreeRTOS + API REST");
+    Serial.println("=========================================");
+
+    // 1. Inicializar sistema de errores
+    ErrorManager::init();
+    Serial.println("[MAIN] ErrorManager OK");
+
+    // 2. Inicializar almacenamiento y cargar configuración
+    StorageManager::init();
+    StorageManager::loadConfig(g_config);
+    Serial.printf("[MAIN] Config cargada - Sensor interval: %lu ms\n",
+                  g_config.sensorReadIntervalMs);
+
+    // 3. Inicializar módulos
+    SensorManager::init();
+    ActuatorManager::init();
+    WiFiManager::init(g_config);
+
+    // 4. Crear tareas FreeRTOS
+    BaseType_t result;
+
+    result = xTaskCreatePinnedToCore(
+        SensorManager::taskFunction, "Sensors",
+        STACK_SENSOR, nullptr, PRIORITY_SENSOR,
+        &taskSensorHandle, 1  // Core 1
+    );
+    if (result != pdPASS) {
+        ErrorManager::logError(ERR_TASK_CREATE, "Tarea Sensor fallida");
+    }
+
+    result = xTaskCreatePinnedToCore(
+        ActuatorManager::taskFunction, "Actuators",
+        STACK_ACTUATOR, nullptr, PRIORITY_ACTUATOR,
+        &taskActuatorHandle, 1  // Core 1
+    );
+    if (result != pdPASS) {
+        ErrorManager::logError(ERR_TASK_CREATE, "Tarea Actuator fallida");
+    }
+
+    result = xTaskCreatePinnedToCore(
+        WiFiManager::taskFunction, "WiFi",
+        STACK_WIFI, nullptr, PRIORITY_WIFI,
+        &taskWiFiHandle, 0  // Core 0 (WiFi core)
+    );
+    if (result != pdPASS) {
+        ErrorManager::logError(ERR_TASK_CREATE, "Tarea WiFi fallida");
+    }
+
+    // 5. Esperar conexión WiFi antes de iniciar API (max 20s)
+    Serial.println("[MAIN] Esperando conexion WiFi...");
+    uint32_t wifiStart = millis();
+    while (!WiFiManager::isConnected() && !WiFiManager::isAPMode()
+           && (millis() - wifiStart) < 20000) {
+        delay(500);
+    }
+
+    // 6. Iniciar servidor API
+    APIServer::init();
+    result = xTaskCreatePinnedToCore(
+        APIServer::taskFunction, "API",
+        STACK_API, nullptr, PRIORITY_API,
+        &taskAPIHandle, 0  // Core 0
+    );
+    if (result != pdPASS) {
+        ErrorManager::logError(ERR_TASK_CREATE, "Tarea API fallida");
+    }
+
+    // 7. LED de estado
+    xTaskCreate(statusLEDTask, "LED", 1024, nullptr, 0, nullptr);
+
+    Serial.println("[MAIN] Sistema iniciado correctamente");
+    Serial.printf("[MAIN] IP: %s\n", WiFiManager::getIP().c_str());
+    Serial.printf("[MAIN] Free heap: %u bytes\n", ESP.getFreeHeap());
 }
 
 void loop() {
-    unsigned long tiempoActual = millis();
+    // Todo se ejecuta en tareas FreeRTOS
+    // loop() solo monitorea el sistema
+    vTaskDelay(pdMS_TO_TICKS(10000));
 
-    // Realizar lectura y enviar datos cada 150 ms
-    if (tiempoActual - tiempoUltimaLectura >= INTERVALO_LECTURA) {
-        lecturadedatos();
-        tiempoUltimaLectura = tiempoActual;
-    }
-
-    switch (estado) {
-        case ESPERANDO_COMANDO:
-            if (Serial.available()) {
-                char var = Serial.read();
-                ejecutarComando(var);
-            }
-            break;
-        case EJECUTANDO_ACCION:
-            if (millis() - tiempoInicioAccion >= TIEMPO_ACCION) {
-                detenerSalidas();
-                estado = ESPERANDO_COMANDO;
-            }
-            break;
-    }
-}
-
-void ejecutarComando(char comando) {
-    switch (comando) {
-        case 'A':
-            activarBomba();
-            break;
-        case 'B':
-            activarVentilador1();
-            break;
-        case 'C':
-            activarVentilador2();
-            break;
-        case 'D':
-            activarBomba();
-            activarVentilador1();
-            activarVentilador2();
-            break;
-        // Agrega más casos de comandos si es necesario
-    }
-}
-
-void activarBomba() {
-    digitalWrite(BOMBA, HIGH);
-    tiempoInicioAccion = millis();
-    estado = EJECUTANDO_ACCION;
-}
-
-void activarVentilador1() {
-    digitalWrite(VENTILADOR1, HIGH);
-    tiempoInicioAccion = millis();
-    estado = EJECUTANDO_ACCION;
-}
-
-void activarVentilador2() {
-    digitalWrite(VENTILADOR2, HIGH);
-    tiempoInicioAccion = millis();
-    estado = EJECUTANDO_ACCION;
-}
-
-void detenerSalidas() {
-    digitalWrite(BOMBA, LOW);
-    digitalWrite(VENTILADOR1, LOW);
-    digitalWrite(VENTILADOR2, LOW);
-}
-
-void lecturadedatos() {
-    // Lógica para leer datos de los sensores y enviarlos por el puerto serie
-    int valorLM35 = analogRead(LM35);
-    int temperaturaLM35 = 10000+((5*valorLM35*100)/1024); // Convertir el valor a temperatura en grados Celsius
-
-    int valorTierra = 10000+analogRead(EN_TIERRA);
-
-    int humedad = 10000+dht.readHumidity();
-    int temperaturaDHT = 10000+dht.readTemperature();
-
-    // Enviar datos por Serial (puedes modificar este formato según tus necesidades)
-    Serial.print(valorTierra);
-    Serial.print("\t");
-    Serial.print(temperaturaLM35);
-    Serial.print("\t");
-    Serial.print(humedad);
-    Serial.print("\t");
-    Serial.print(temperaturaDHT);
-    Serial.print("\t"); 
-    
+    // Log periódico de estado
+    SensorData data = SensorManager::getLatest();
+    Serial.printf("[MAIN] T_LM35=%.1f°C T_DHT=%.1f°C H=%.1f%% Suelo=%.1f%% | Heap=%u | Errores=0x%04X\n",
+                  data.temperatureLM35, data.temperatureDHT,
+                  data.humidity, data.soilMoisture,
+                  ESP.getFreeHeap(), ErrorManager::getActiveFlags());
 }

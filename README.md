@@ -1,53 +1,117 @@
-# Sistema de Control de Invernadero Expotec 2023
+# Sistema de Control de Invernadero — Expotec 2023
 
+Proyecto presentado en la **Expotec** de la **Universidad Técnica Federico Santa María (UTFSM)**.
 
+Sistema de monitoreo y control de invernadero basado en un ESP32, con sensores de temperatura, humedad ambiental y humedad de suelo, y actuadores (bomba de agua + ventiladores). Incluye una API REST/WebSocket embebida en el microcontrolador y un dashboard en Python (Streamlit).
 
-## Descripción
+## Estructura del proyecto
 
-Este proyecto es un sistema de control de invernadero basado en control On-off. Utiliza tecnologías como LabVIEW 2013 y Arduino Firmware para proporcionar un control eficiente de las condiciones ambientales dentro del invernadero. La comunicación entre LabVIEW y Arduino se realiza a través de un puerto serial. Los valores de temperatura se pueden ajustar directamente en el código CPP.
+```
+Expotec Codigo/     ← Firmware ESP32 (PlatformIO / C++)
+Expotec_Python/     ← Dashboard Streamlit + Simulador ESP32
+```
 
-## Características Clave
+## Firmware ESP32 (`Expotec Codigo/`)
 
-- Control de temperatura y humedad en tiempo real.
-- Interfaz de usuario amigable diseñada con LabVIEW 2013.
-- Integración con sensores, incluyendo el sensor Dallas 18B20, DHT11 y el sensor de humedad YI-38, para un control preciso.
-- Configuración personalizada de umbrales y alarmas a través del código de arduino.
-- Control de dispositivos, como bomba y ventiladores, para mantener las condiciones ideales.
+Firmware en C++ para ESP32 compilado con PlatformIO. Implementa:
 
-## Requisitos de Instalación
+- Lectura de sensores: **LM35** (temperatura), **DHT11** (temperatura + humedad), **sensor capacitivo de suelo**
+- Control de actuadores: **bomba de agua**, **2 ventiladores** con duración temporizada
+- **Modo automático**: activa actuadores según umbrales configurables
+- **API REST** completa (`/api/sensors`, `/api/control`, `/api/config`, etc.)
+- **WebSocket** con broadcast en tiempo real cada 500ms
+- **Dashboard web** embebido accesible desde el navegador
+- Almacenamiento persistente de configuración en **NVS**
+- Modo **Access Point** de fallback si no hay WiFi
 
-Para ejecutar este proyecto, necesitas:
+Documentación completa de la API en [`Expotec Codigo/doc.md`](Expotec%20Codigo/doc.md).
 
-- LabVIEW 2013.
-- Arduino IDE (versión X.X.X)
-- Hardware compatible con Arduino (sensores Dallas 18B20, DHT11, sensor de humedad YI-38, sensores adicionales).
-- Conexión física entre tu computadora y el Arduino a través de un puerto serial.
-- NI Visa (versión 5.3) para la comunicación con LabVIEW.
+### Sensores
 
-## Instrucciones de Uso
+| Sensor | Medición | Pin |
+|--------|----------|-----|
+| LM35 | Temperatura (°C) | Analógico |
+| DHT11 | Temperatura (°C) + Humedad (%) | Digital |
+| Capacitivo | Humedad del suelo (%) | Analógico |
 
-1. Descarga y ejecuta la última versión del software.
-2. Conecta los sensores y actuadores Arduino a tu invernadero.
-3. Asegúrate de que la comunicación por puerto serial esté establecida entre LabVIEW y Arduino.
-4. Abre la interfaz de usuario de LabVIEW 2013.
-5. Configura los umbrales de temperatura y humedad directamente en el código CPP.
-6. Inicia el sistema de control y monitorea las condiciones ambientales en tiempo real.
-7. Controla dispositivos como la bomba y los ventiladores según sea necesario.
+### Actuadores
 
-## Ejemplos y Escenarios de Uso
+| Actuador | Función |
+|----------|---------|
+| Bomba de agua | Riego |
+| Ventilador 1 | Ventilación |
+| Ventilador 2 | Ventilación |
 
-- Controla la temperatura y humedad en tu invernadero para el cultivo de plantas sensibles.
-- Automatiza el riego y la ventilación en función de las condiciones actuales.
-- Recibe alertas cuando se detecten condiciones fuera de los umbrales establecidos.
+## Dashboard Python (`Expotec_Python/`)
 
-## Contribución y Desarrollo
+Aplicación Streamlit que se conecta al ESP32 (o al simulador) vía HTTP.
 
-Agradecemos las contribuciones de la comunidad. Si deseas contribuir a este proyecto, sigue los pasos a continuación:
+### Tabs
 
-1. Haz un fork del repositorio.
-2. Crea una nueva rama para tu contribución.
-3. Realiza los cambios y pruebas necesarios.
-4. Envía una solicitud de extracción (pull request).
+- **Dashboard** — Métricas de sensores en vivo, gráfica de historial (Plotly), estado del sistema y actuadores. Auto-refresh configurable.
+- **Control** — Activar/desactivar bomba y ventiladores con duración personalizada.
+- **Configuración** — Umbrales de temperatura/humedad, intervalos de lectura, modo automático, cambio de WiFi.
+- **Errores** — Log de errores del sistema con opción de limpiar.
+
+### Simulador ESP32
+
+Servidor FastAPI que replica toda la API del ESP32 para desarrollo y pruebas sin hardware:
+
+- Lecturas de sensores con variación sinusoidal + ruido realista
+- Los actuadores afectan los sensores (bomba sube humedad suelo, ventiladores bajan temperatura)
+- Modo automático funcional
+- Fallos de lectura aleatorios (1%)
+- WebSocket con broadcast automático
+
+### Ejecución local
+
+```bash
+cd Expotec_Python
+
+# Terminal 1: simulador
+pip install -r requirements-simulator.txt
+uvicorn simulator:app --host 0.0.0.0 --port 8080
+
+# Terminal 2: dashboard
+pip install -r requirements.txt
+streamlit run app.py
+# Poner localhost:8080 como IP en la barra lateral
+```
+
+### Ejecución con Docker
+
+```bash
+cd Expotec_Python
+
+# Terminal 1: simulador (en el host)
+uvicorn simulator:app --host 0.0.0.0 --port 8080
+
+# Terminal 2: dashboard (Docker)
+docker compose up --build
+# Acceder a http://localhost:8501
+# Se conecta al simulador vía host.docker.internal:8080
+```
+
+### Con ESP32 real
+
+Conectar el ESP32 a la misma red WiFi y poner su IP en la barra lateral del dashboard.
+
+## Tecnologías
+
+| Componente | Tecnología |
+|------------|------------|
+| Microcontrolador | ESP32 |
+| Firmware | C++ / PlatformIO / Arduino Framework |
+| Servidor embebido | ESPAsyncWebServer |
+| Dashboard | Python / Streamlit / Plotly |
+| Simulador | Python / FastAPI / Uvicorn |
+| Contenedores | Docker / Docker Compose |
+
+## Requisitos
+
+- **Firmware**: PlatformIO (VSCode)
+- **Dashboard**: Python 3.10+, Docker (opcional)
+- **Hardware**: ESP32, LM35, DHT11, sensor de humedad de suelo, bomba, ventiladores, relés
 
 ## Licencia
 
@@ -56,3 +120,5 @@ Este proyecto está bajo la [Licencia Apache 2.0](https://www.apache.org/license
 ## Contacto y Soporte
 
 Si tienes preguntas o necesitas asistencia, puedes contactarme en `b.riquelme.gomez@gmail.com`.
+
+El simulador acepta la variable `EXPOTEC_SIM_WIFI_PASSWORD` para configurar su contraseña Wi-Fi.
