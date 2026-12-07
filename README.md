@@ -56,3 +56,5 @@ Este proyecto está bajo la [Licencia Apache 2.0](https://www.apache.org/license
 ## Contacto y Soporte
 
 Si tienes preguntas o necesitas asistencia, puedes contactarme en `b.riquelme.gomez@gmail.com`.
+
+Define `EXPOTEC_AP_PASSWORD` en el entorno de PlatformIO con al menos 8 caracteres antes de compilar.
